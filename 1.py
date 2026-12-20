@@ -2397,6 +2397,159 @@ def has_audio_stream(video_path):
     except Exception:
         return True
 
+
+# ==============================================================================
+# CHẾ ĐỘ ĐA VPS GITHUB SONG SONG (SPLIT -> GOFILE -> PARALLEL RENDER -> MERGE)
+# ==============================================================================
+PARALLEL_JOBS = {}
+PARALLEL_JOBS_LOCK = threading.Lock()
+
+
+def dispatch_github_vps_with_account(job_id, token, repo, relay_url):
+    """Kích hoạt GitHub Actions worker bằng một tài khoản cụ thể trong pool."""
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    r_check = requests.get(f"https://api.github.com/repos/{repo}", headers=headers, timeout=15)
+    default_branch = r_check.json().get("default_branch", "main") if r_check.status_code == 200 else "main"
+    disp_url = f"https://api.github.com/repos/{repo}/actions/workflows/nexus_worker.yml/dispatches"
+    resp = requests.post(
+        disp_url,
+        headers=headers,
+        json={"ref": default_branch, "inputs": {"relay_url": relay_url, "job_id": job_id}},
+        timeout=20
+    )
+    if resp.status_code not in (200, 201, 204):
+        raise RuntimeError(f"Lỗi kích hoạt VPS {repo} ({resp.status_code}): {resp.text}")
+    return True
+
+
+def build_parallel_splitter_script(parent_job_id, relay_url, chunk_seconds=300):
+    """Script chạy trên VPS 1: Tải video gốc, cắt nhỏ bằng ffmpeg -c copy, upload lên Gofile, báo về Relay rồi tắt."""
+    return f'''import os, sys, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+CHUNK_SEC = {int(chunk_seconds)}
+
+def upload_to_gofile(filepath):
+    srv = "store1"
+    try:
+        r_s = requests.get("https://api.gofile.io/servers", timeout=15).json()
+        if r_s.get("status") == "ok" and r_s["data"]["servers"]:
+            srv = r_s["data"]["servers"][0]["name"]
+    except Exception:
+        pass
+    with open(filepath, "rb") as f:
+        r = requests.post(f"https://{{srv}}.gofile.io/contents/uploadfile", files={{"file": f}}, timeout=300).json()
+    if r.get("status") == "ok":
+        return r["data"].get("downloadPage") or r["data"].get("directLink") or ""
+    raise RuntimeError(f"Gofile upload failed: {{r}}")
+
+os.makedirs("split_work", exist_ok=True)
+in_vid = "split_work/input.mp4"
+with requests.get(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/source_video", stream=True, timeout=300) as r:
+    r.raise_for_status()
+    with open(in_vid, "wb") as f:
+        for ch in r.iter_content(1024*1024):
+            if ch: f.write(ch)
+
+subprocess.run([
+    "ffmpeg", "-y", "-i", in_vid, "-c", "copy", "-map", "0",
+    "-f", "segment", "-segment_time", str(CHUNK_SEC), "-reset_timestamps", "1",
+    "split_work/chunk_%03d.mp4"
+], check=True)
+
+chunks = sorted([os.path.join("split_work", x) for x in os.listdir("split_work") if x.startswith("chunk_") and x.endswith(".mp4")])
+chunk_urls = []
+for idx, cp in enumerate(chunks):
+    url = upload_to_gofile(cp)
+    chunk_urls.append({{"index": idx, "url": url}})
+    print(f"[Splitter] Uploaded chunk {{idx+1}}/{{len(chunks)}} -> {{url}}", flush=True)
+
+requests.post(f"{{RELAY_URL}}/api/relay/parallel/{{PARENT_JOB_ID}}/chunks", json={{"chunks": chunk_urls}}, timeout=30)
+print("[Splitter] Done! Stopping Splitter VPS.", flush=True)
+'''
+
+
+def build_parallel_merger_script(parent_job_id, relay_url, part_urls):
+    """Script chạy trên VPS cuối: Tải các đoạn đã render từ Gofile, ghép bằng ffmpeg -c copy (không render lại), gửi về tool."""
+    return f'''import os, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+PART_URLS = {json.dumps(part_urls)}
+
+os.makedirs("merge_work", exist_ok=True)
+concat_lines = []
+for idx, url in enumerate(PART_URLS):
+    out_p = f"merge_work/part_{{idx:03d}}.mp4"
+    with requests.get(url, stream=True, timeout=300) as r:
+        r.raise_for_status()
+        with open(out_p, "wb") as f:
+            for ch in r.iter_content(1024*1024):
+                if ch: f.write(ch)
+    concat_lines.append(f"file 'part_{{idx:03d}}.mp4'\\n")
+
+with open("merge_work/concat.txt", "w", encoding="utf-8") as f:
+    f.writelines(concat_lines)
+
+final_mp4 = "merge_work/output_final.mp4"
+subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "merge_work/concat.txt", "-c", "copy", final_mp4], check=True)
+with open(final_mp4, "rb") as f:
+    requests.post(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/upload_result", files={{"file": ("output_vietsub.mp4", f, "video/mp4")}}, timeout=600)
+print("[Merger] Merged & uploaded final video! Stopping Merger VPS.", flush=True)
+'''
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/chunks", methods=["POST"])
+def api_parallel_receive_chunks(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    chunks = data.get("chunks") or []
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": request.host_url.rstrip("/")})
+        pj["chunks"] = chunks
+        pj["total"] = len(chunks)
+    relay_url = pj["relay_url"]
+    pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+    for idx, ch in enumerate(chunks):
+        sub_job_id = f"{parent_job_id}_part_{idx:03d}"
+        if pool:
+            acc = pool[idx % len(pool)]
+            try:
+                dispatch_github_vps_with_account(sub_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch part {idx}: {e}", flush=True)
+    return jsonify({"status": "ok", "dispatched": len(chunks)})
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/part_done", methods=["POST"])
+def api_parallel_part_done(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    idx = int(data.get("index", 0))
+    url = data.get("url", "")
+    ready_to_merge = False
+    part_urls = []
+    relay_url = request.host_url.rstrip("/")
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": relay_url})
+        pj["parts"][idx] = url
+        total = pj.get("total", 0)
+        if total > 0 and len(pj["parts"]) >= total and not pj.get("merging"):
+            pj["merging"] = True
+            ready_to_merge = True
+            part_urls = [pj["parts"][i] for i in range(total)]
+            relay_url = pj.get("relay_url", relay_url)
+    if ready_to_merge:
+        merge_job_id = f"{parent_job_id}_merge"
+        pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+        if pool:
+            acc = pool[0]
+            try:
+                dispatch_github_vps_with_account(merge_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch merger: {e}", flush=True)
+    return jsonify({"status": "ok", "ready_to_merge": ready_to_merge})
+
 def get_video_info(video_path):
     try:
         import av
@@ -7828,6 +7981,159 @@ def is_pot_server_alive(host="127.0.0.1", port=4416):
     try:
         with socket.create_connection((host, port), timeout=0.4):
             return True
+
+
+# ==============================================================================
+# CHẾ ĐỘ ĐA VPS GITHUB SONG SONG (SPLIT -> GOFILE -> PARALLEL RENDER -> MERGE)
+# ==============================================================================
+PARALLEL_JOBS = {}
+PARALLEL_JOBS_LOCK = threading.Lock()
+
+
+def dispatch_github_vps_with_account(job_id, token, repo, relay_url):
+    """Kích hoạt GitHub Actions worker bằng một tài khoản cụ thể trong pool."""
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    r_check = requests.get(f"https://api.github.com/repos/{repo}", headers=headers, timeout=15)
+    default_branch = r_check.json().get("default_branch", "main") if r_check.status_code == 200 else "main"
+    disp_url = f"https://api.github.com/repos/{repo}/actions/workflows/nexus_worker.yml/dispatches"
+    resp = requests.post(
+        disp_url,
+        headers=headers,
+        json={"ref": default_branch, "inputs": {"relay_url": relay_url, "job_id": job_id}},
+        timeout=20
+    )
+    if resp.status_code not in (200, 201, 204):
+        raise RuntimeError(f"Lỗi kích hoạt VPS {repo} ({resp.status_code}): {resp.text}")
+    return True
+
+
+def build_parallel_splitter_script(parent_job_id, relay_url, chunk_seconds=300):
+    """Script chạy trên VPS 1: Tải video gốc, cắt nhỏ bằng ffmpeg -c copy, upload lên Gofile, báo về Relay rồi tắt."""
+    return f'''import os, sys, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+CHUNK_SEC = {int(chunk_seconds)}
+
+def upload_to_gofile(filepath):
+    srv = "store1"
+    try:
+        r_s = requests.get("https://api.gofile.io/servers", timeout=15).json()
+        if r_s.get("status") == "ok" and r_s["data"]["servers"]:
+            srv = r_s["data"]["servers"][0]["name"]
+    except Exception:
+        pass
+    with open(filepath, "rb") as f:
+        r = requests.post(f"https://{{srv}}.gofile.io/contents/uploadfile", files={{"file": f}}, timeout=300).json()
+    if r.get("status") == "ok":
+        return r["data"].get("downloadPage") or r["data"].get("directLink") or ""
+    raise RuntimeError(f"Gofile upload failed: {{r}}")
+
+os.makedirs("split_work", exist_ok=True)
+in_vid = "split_work/input.mp4"
+with requests.get(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/source_video", stream=True, timeout=300) as r:
+    r.raise_for_status()
+    with open(in_vid, "wb") as f:
+        for ch in r.iter_content(1024*1024):
+            if ch: f.write(ch)
+
+subprocess.run([
+    "ffmpeg", "-y", "-i", in_vid, "-c", "copy", "-map", "0",
+    "-f", "segment", "-segment_time", str(CHUNK_SEC), "-reset_timestamps", "1",
+    "split_work/chunk_%03d.mp4"
+], check=True)
+
+chunks = sorted([os.path.join("split_work", x) for x in os.listdir("split_work") if x.startswith("chunk_") and x.endswith(".mp4")])
+chunk_urls = []
+for idx, cp in enumerate(chunks):
+    url = upload_to_gofile(cp)
+    chunk_urls.append({{"index": idx, "url": url}})
+    print(f"[Splitter] Uploaded chunk {{idx+1}}/{{len(chunks)}} -> {{url}}", flush=True)
+
+requests.post(f"{{RELAY_URL}}/api/relay/parallel/{{PARENT_JOB_ID}}/chunks", json={{"chunks": chunk_urls}}, timeout=30)
+print("[Splitter] Done! Stopping Splitter VPS.", flush=True)
+'''
+
+
+def build_parallel_merger_script(parent_job_id, relay_url, part_urls):
+    """Script chạy trên VPS cuối: Tải các đoạn đã render từ Gofile, ghép bằng ffmpeg -c copy (không render lại), gửi về tool."""
+    return f'''import os, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+PART_URLS = {json.dumps(part_urls)}
+
+os.makedirs("merge_work", exist_ok=True)
+concat_lines = []
+for idx, url in enumerate(PART_URLS):
+    out_p = f"merge_work/part_{{idx:03d}}.mp4"
+    with requests.get(url, stream=True, timeout=300) as r:
+        r.raise_for_status()
+        with open(out_p, "wb") as f:
+            for ch in r.iter_content(1024*1024):
+                if ch: f.write(ch)
+    concat_lines.append(f"file 'part_{{idx:03d}}.mp4'\\n")
+
+with open("merge_work/concat.txt", "w", encoding="utf-8") as f:
+    f.writelines(concat_lines)
+
+final_mp4 = "merge_work/output_final.mp4"
+subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "merge_work/concat.txt", "-c", "copy", final_mp4], check=True)
+with open(final_mp4, "rb") as f:
+    requests.post(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/upload_result", files={{"file": ("output_vietsub.mp4", f, "video/mp4")}}, timeout=600)
+print("[Merger] Merged & uploaded final video! Stopping Merger VPS.", flush=True)
+'''
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/chunks", methods=["POST"])
+def api_parallel_receive_chunks(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    chunks = data.get("chunks") or []
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": request.host_url.rstrip("/")})
+        pj["chunks"] = chunks
+        pj["total"] = len(chunks)
+    relay_url = pj["relay_url"]
+    pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+    for idx, ch in enumerate(chunks):
+        sub_job_id = f"{parent_job_id}_part_{idx:03d}"
+        if pool:
+            acc = pool[idx % len(pool)]
+            try:
+                dispatch_github_vps_with_account(sub_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch part {idx}: {e}", flush=True)
+    return jsonify({"status": "ok", "dispatched": len(chunks)})
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/part_done", methods=["POST"])
+def api_parallel_part_done(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    idx = int(data.get("index", 0))
+    url = data.get("url", "")
+    ready_to_merge = False
+    part_urls = []
+    relay_url = request.host_url.rstrip("/")
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": relay_url})
+        pj["parts"][idx] = url
+        total = pj.get("total", 0)
+        if total > 0 and len(pj["parts"]) >= total and not pj.get("merging"):
+            pj["merging"] = True
+            ready_to_merge = True
+            part_urls = [pj["parts"][i] for i in range(total)]
+            relay_url = pj.get("relay_url", relay_url)
+    if ready_to_merge:
+        merge_job_id = f"{parent_job_id}_merge"
+        pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+        if pool:
+            acc = pool[0]
+            try:
+                dispatch_github_vps_with_account(merge_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch merger: {e}", flush=True)
+    return jsonify({"status": "ok", "ready_to_merge": ready_to_merge})
     except Exception:
         return False
 
@@ -7888,7 +8194,160 @@ def download_youtube_via_public_api(video_id, out_mp4_path, ws_id=None):
                             if chunk:
                                 f_out.write(chunk)
                 if os.path.exists(out_mp4_path) and os.path.getsize(out_mp4_path) > 50_000:
-                    return True, video_title, duration
+                    return True
+
+
+# ==============================================================================
+# CHẾ ĐỘ ĐA VPS GITHUB SONG SONG (SPLIT -> GOFILE -> PARALLEL RENDER -> MERGE)
+# ==============================================================================
+PARALLEL_JOBS = {}
+PARALLEL_JOBS_LOCK = threading.Lock()
+
+
+def dispatch_github_vps_with_account(job_id, token, repo, relay_url):
+    """Kích hoạt GitHub Actions worker bằng một tài khoản cụ thể trong pool."""
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    r_check = requests.get(f"https://api.github.com/repos/{repo}", headers=headers, timeout=15)
+    default_branch = r_check.json().get("default_branch", "main") if r_check.status_code == 200 else "main"
+    disp_url = f"https://api.github.com/repos/{repo}/actions/workflows/nexus_worker.yml/dispatches"
+    resp = requests.post(
+        disp_url,
+        headers=headers,
+        json={"ref": default_branch, "inputs": {"relay_url": relay_url, "job_id": job_id}},
+        timeout=20
+    )
+    if resp.status_code not in (200, 201, 204):
+        raise RuntimeError(f"Lỗi kích hoạt VPS {repo} ({resp.status_code}): {resp.text}")
+    return True
+
+
+def build_parallel_splitter_script(parent_job_id, relay_url, chunk_seconds=300):
+    """Script chạy trên VPS 1: Tải video gốc, cắt nhỏ bằng ffmpeg -c copy, upload lên Gofile, báo về Relay rồi tắt."""
+    return f'''import os, sys, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+CHUNK_SEC = {int(chunk_seconds)}
+
+def upload_to_gofile(filepath):
+    srv = "store1"
+    try:
+        r_s = requests.get("https://api.gofile.io/servers", timeout=15).json()
+        if r_s.get("status") == "ok" and r_s["data"]["servers"]:
+            srv = r_s["data"]["servers"][0]["name"]
+    except Exception:
+        pass
+    with open(filepath, "rb") as f:
+        r = requests.post(f"https://{{srv}}.gofile.io/contents/uploadfile", files={{"file": f}}, timeout=300).json()
+    if r.get("status") == "ok":
+        return r["data"].get("downloadPage") or r["data"].get("directLink") or ""
+    raise RuntimeError(f"Gofile upload failed: {{r}}")
+
+os.makedirs("split_work", exist_ok=True)
+in_vid = "split_work/input.mp4"
+with requests.get(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/source_video", stream=True, timeout=300) as r:
+    r.raise_for_status()
+    with open(in_vid, "wb") as f:
+        for ch in r.iter_content(1024*1024):
+            if ch: f.write(ch)
+
+subprocess.run([
+    "ffmpeg", "-y", "-i", in_vid, "-c", "copy", "-map", "0",
+    "-f", "segment", "-segment_time", str(CHUNK_SEC), "-reset_timestamps", "1",
+    "split_work/chunk_%03d.mp4"
+], check=True)
+
+chunks = sorted([os.path.join("split_work", x) for x in os.listdir("split_work") if x.startswith("chunk_") and x.endswith(".mp4")])
+chunk_urls = []
+for idx, cp in enumerate(chunks):
+    url = upload_to_gofile(cp)
+    chunk_urls.append({{"index": idx, "url": url}})
+    print(f"[Splitter] Uploaded chunk {{idx+1}}/{{len(chunks)}} -> {{url}}", flush=True)
+
+requests.post(f"{{RELAY_URL}}/api/relay/parallel/{{PARENT_JOB_ID}}/chunks", json={{"chunks": chunk_urls}}, timeout=30)
+print("[Splitter] Done! Stopping Splitter VPS.", flush=True)
+'''
+
+
+def build_parallel_merger_script(parent_job_id, relay_url, part_urls):
+    """Script chạy trên VPS cuối: Tải các đoạn đã render từ Gofile, ghép bằng ffmpeg -c copy (không render lại), gửi về tool."""
+    return f'''import os, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+PART_URLS = {json.dumps(part_urls)}
+
+os.makedirs("merge_work", exist_ok=True)
+concat_lines = []
+for idx, url in enumerate(PART_URLS):
+    out_p = f"merge_work/part_{{idx:03d}}.mp4"
+    with requests.get(url, stream=True, timeout=300) as r:
+        r.raise_for_status()
+        with open(out_p, "wb") as f:
+            for ch in r.iter_content(1024*1024):
+                if ch: f.write(ch)
+    concat_lines.append(f"file 'part_{{idx:03d}}.mp4'\\n")
+
+with open("merge_work/concat.txt", "w", encoding="utf-8") as f:
+    f.writelines(concat_lines)
+
+final_mp4 = "merge_work/output_final.mp4"
+subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "merge_work/concat.txt", "-c", "copy", final_mp4], check=True)
+with open(final_mp4, "rb") as f:
+    requests.post(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/upload_result", files={{"file": ("output_vietsub.mp4", f, "video/mp4")}}, timeout=600)
+print("[Merger] Merged & uploaded final video! Stopping Merger VPS.", flush=True)
+'''
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/chunks", methods=["POST"])
+def api_parallel_receive_chunks(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    chunks = data.get("chunks") or []
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": request.host_url.rstrip("/")})
+        pj["chunks"] = chunks
+        pj["total"] = len(chunks)
+    relay_url = pj["relay_url"]
+    pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+    for idx, ch in enumerate(chunks):
+        sub_job_id = f"{parent_job_id}_part_{idx:03d}"
+        if pool:
+            acc = pool[idx % len(pool)]
+            try:
+                dispatch_github_vps_with_account(sub_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch part {idx}: {e}", flush=True)
+    return jsonify({"status": "ok", "dispatched": len(chunks)})
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/part_done", methods=["POST"])
+def api_parallel_part_done(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    idx = int(data.get("index", 0))
+    url = data.get("url", "")
+    ready_to_merge = False
+    part_urls = []
+    relay_url = request.host_url.rstrip("/")
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": relay_url})
+        pj["parts"][idx] = url
+        total = pj.get("total", 0)
+        if total > 0 and len(pj["parts"]) >= total and not pj.get("merging"):
+            pj["merging"] = True
+            ready_to_merge = True
+            part_urls = [pj["parts"][i] for i in range(total)]
+            relay_url = pj.get("relay_url", relay_url)
+    if ready_to_merge:
+        merge_job_id = f"{parent_job_id}_merge"
+        pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+        if pool:
+            acc = pool[0]
+            try:
+                dispatch_github_vps_with_account(merge_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch merger: {e}", flush=True)
+    return jsonify({"status": "ok", "ready_to_merge": ready_to_merge}), video_title, duration
             else:
                 # Nếu chỉ có luồng tách rời (video riêng, audio riêng)
                 v_cand = [s for s in video_streams if s.get("videoOnly") and (s.get("height") or 0) <= 1080 and s.get("url")]
@@ -7921,7 +8380,160 @@ def download_youtube_via_public_api(video_id, out_mp4_path, ws_id=None):
                             try: os.remove(tf)
                             except Exception: pass
                     if os.path.exists(out_mp4_path) and os.path.getsize(out_mp4_path) > 50_000:
-                        return True, video_title, duration
+                        return True
+
+
+# ==============================================================================
+# CHẾ ĐỘ ĐA VPS GITHUB SONG SONG (SPLIT -> GOFILE -> PARALLEL RENDER -> MERGE)
+# ==============================================================================
+PARALLEL_JOBS = {}
+PARALLEL_JOBS_LOCK = threading.Lock()
+
+
+def dispatch_github_vps_with_account(job_id, token, repo, relay_url):
+    """Kích hoạt GitHub Actions worker bằng một tài khoản cụ thể trong pool."""
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    r_check = requests.get(f"https://api.github.com/repos/{repo}", headers=headers, timeout=15)
+    default_branch = r_check.json().get("default_branch", "main") if r_check.status_code == 200 else "main"
+    disp_url = f"https://api.github.com/repos/{repo}/actions/workflows/nexus_worker.yml/dispatches"
+    resp = requests.post(
+        disp_url,
+        headers=headers,
+        json={"ref": default_branch, "inputs": {"relay_url": relay_url, "job_id": job_id}},
+        timeout=20
+    )
+    if resp.status_code not in (200, 201, 204):
+        raise RuntimeError(f"Lỗi kích hoạt VPS {repo} ({resp.status_code}): {resp.text}")
+    return True
+
+
+def build_parallel_splitter_script(parent_job_id, relay_url, chunk_seconds=300):
+    """Script chạy trên VPS 1: Tải video gốc, cắt nhỏ bằng ffmpeg -c copy, upload lên Gofile, báo về Relay rồi tắt."""
+    return f'''import os, sys, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+CHUNK_SEC = {int(chunk_seconds)}
+
+def upload_to_gofile(filepath):
+    srv = "store1"
+    try:
+        r_s = requests.get("https://api.gofile.io/servers", timeout=15).json()
+        if r_s.get("status") == "ok" and r_s["data"]["servers"]:
+            srv = r_s["data"]["servers"][0]["name"]
+    except Exception:
+        pass
+    with open(filepath, "rb") as f:
+        r = requests.post(f"https://{{srv}}.gofile.io/contents/uploadfile", files={{"file": f}}, timeout=300).json()
+    if r.get("status") == "ok":
+        return r["data"].get("downloadPage") or r["data"].get("directLink") or ""
+    raise RuntimeError(f"Gofile upload failed: {{r}}")
+
+os.makedirs("split_work", exist_ok=True)
+in_vid = "split_work/input.mp4"
+with requests.get(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/source_video", stream=True, timeout=300) as r:
+    r.raise_for_status()
+    with open(in_vid, "wb") as f:
+        for ch in r.iter_content(1024*1024):
+            if ch: f.write(ch)
+
+subprocess.run([
+    "ffmpeg", "-y", "-i", in_vid, "-c", "copy", "-map", "0",
+    "-f", "segment", "-segment_time", str(CHUNK_SEC), "-reset_timestamps", "1",
+    "split_work/chunk_%03d.mp4"
+], check=True)
+
+chunks = sorted([os.path.join("split_work", x) for x in os.listdir("split_work") if x.startswith("chunk_") and x.endswith(".mp4")])
+chunk_urls = []
+for idx, cp in enumerate(chunks):
+    url = upload_to_gofile(cp)
+    chunk_urls.append({{"index": idx, "url": url}})
+    print(f"[Splitter] Uploaded chunk {{idx+1}}/{{len(chunks)}} -> {{url}}", flush=True)
+
+requests.post(f"{{RELAY_URL}}/api/relay/parallel/{{PARENT_JOB_ID}}/chunks", json={{"chunks": chunk_urls}}, timeout=30)
+print("[Splitter] Done! Stopping Splitter VPS.", flush=True)
+'''
+
+
+def build_parallel_merger_script(parent_job_id, relay_url, part_urls):
+    """Script chạy trên VPS cuối: Tải các đoạn đã render từ Gofile, ghép bằng ffmpeg -c copy (không render lại), gửi về tool."""
+    return f'''import os, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+PART_URLS = {json.dumps(part_urls)}
+
+os.makedirs("merge_work", exist_ok=True)
+concat_lines = []
+for idx, url in enumerate(PART_URLS):
+    out_p = f"merge_work/part_{{idx:03d}}.mp4"
+    with requests.get(url, stream=True, timeout=300) as r:
+        r.raise_for_status()
+        with open(out_p, "wb") as f:
+            for ch in r.iter_content(1024*1024):
+                if ch: f.write(ch)
+    concat_lines.append(f"file 'part_{{idx:03d}}.mp4'\\n")
+
+with open("merge_work/concat.txt", "w", encoding="utf-8") as f:
+    f.writelines(concat_lines)
+
+final_mp4 = "merge_work/output_final.mp4"
+subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "merge_work/concat.txt", "-c", "copy", final_mp4], check=True)
+with open(final_mp4, "rb") as f:
+    requests.post(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/upload_result", files={{"file": ("output_vietsub.mp4", f, "video/mp4")}}, timeout=600)
+print("[Merger] Merged & uploaded final video! Stopping Merger VPS.", flush=True)
+'''
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/chunks", methods=["POST"])
+def api_parallel_receive_chunks(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    chunks = data.get("chunks") or []
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": request.host_url.rstrip("/")})
+        pj["chunks"] = chunks
+        pj["total"] = len(chunks)
+    relay_url = pj["relay_url"]
+    pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+    for idx, ch in enumerate(chunks):
+        sub_job_id = f"{parent_job_id}_part_{idx:03d}"
+        if pool:
+            acc = pool[idx % len(pool)]
+            try:
+                dispatch_github_vps_with_account(sub_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch part {idx}: {e}", flush=True)
+    return jsonify({"status": "ok", "dispatched": len(chunks)})
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/part_done", methods=["POST"])
+def api_parallel_part_done(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    idx = int(data.get("index", 0))
+    url = data.get("url", "")
+    ready_to_merge = False
+    part_urls = []
+    relay_url = request.host_url.rstrip("/")
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": relay_url})
+        pj["parts"][idx] = url
+        total = pj.get("total", 0)
+        if total > 0 and len(pj["parts"]) >= total and not pj.get("merging"):
+            pj["merging"] = True
+            ready_to_merge = True
+            part_urls = [pj["parts"][i] for i in range(total)]
+            relay_url = pj.get("relay_url", relay_url)
+    if ready_to_merge:
+        merge_job_id = f"{parent_job_id}_merge"
+        pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+        if pool:
+            acc = pool[0]
+            try:
+                dispatch_github_vps_with_account(merge_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch merger: {e}", flush=True)
+    return jsonify({"status": "ok", "ready_to_merge": ready_to_merge}), video_title, duration
         except Exception as e_piped:
             print(f"[!] Piped instance {inst} thất bại: {e_piped}", flush=True)
 
@@ -7948,7 +8560,160 @@ def download_youtube_via_public_api(video_id, out_mp4_path, ws_id=None):
                         for chunk in s_res.iter_content(chunk_size=1024 * 1024):
                             if chunk: f_out.write(chunk)
                 if os.path.exists(out_mp4_path) and os.path.getsize(out_mp4_path) > 50_000:
-                    return True, video_title, duration
+                    return True
+
+
+# ==============================================================================
+# CHẾ ĐỘ ĐA VPS GITHUB SONG SONG (SPLIT -> GOFILE -> PARALLEL RENDER -> MERGE)
+# ==============================================================================
+PARALLEL_JOBS = {}
+PARALLEL_JOBS_LOCK = threading.Lock()
+
+
+def dispatch_github_vps_with_account(job_id, token, repo, relay_url):
+    """Kích hoạt GitHub Actions worker bằng một tài khoản cụ thể trong pool."""
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    r_check = requests.get(f"https://api.github.com/repos/{repo}", headers=headers, timeout=15)
+    default_branch = r_check.json().get("default_branch", "main") if r_check.status_code == 200 else "main"
+    disp_url = f"https://api.github.com/repos/{repo}/actions/workflows/nexus_worker.yml/dispatches"
+    resp = requests.post(
+        disp_url,
+        headers=headers,
+        json={"ref": default_branch, "inputs": {"relay_url": relay_url, "job_id": job_id}},
+        timeout=20
+    )
+    if resp.status_code not in (200, 201, 204):
+        raise RuntimeError(f"Lỗi kích hoạt VPS {repo} ({resp.status_code}): {resp.text}")
+    return True
+
+
+def build_parallel_splitter_script(parent_job_id, relay_url, chunk_seconds=300):
+    """Script chạy trên VPS 1: Tải video gốc, cắt nhỏ bằng ffmpeg -c copy, upload lên Gofile, báo về Relay rồi tắt."""
+    return f'''import os, sys, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+CHUNK_SEC = {int(chunk_seconds)}
+
+def upload_to_gofile(filepath):
+    srv = "store1"
+    try:
+        r_s = requests.get("https://api.gofile.io/servers", timeout=15).json()
+        if r_s.get("status") == "ok" and r_s["data"]["servers"]:
+            srv = r_s["data"]["servers"][0]["name"]
+    except Exception:
+        pass
+    with open(filepath, "rb") as f:
+        r = requests.post(f"https://{{srv}}.gofile.io/contents/uploadfile", files={{"file": f}}, timeout=300).json()
+    if r.get("status") == "ok":
+        return r["data"].get("downloadPage") or r["data"].get("directLink") or ""
+    raise RuntimeError(f"Gofile upload failed: {{r}}")
+
+os.makedirs("split_work", exist_ok=True)
+in_vid = "split_work/input.mp4"
+with requests.get(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/source_video", stream=True, timeout=300) as r:
+    r.raise_for_status()
+    with open(in_vid, "wb") as f:
+        for ch in r.iter_content(1024*1024):
+            if ch: f.write(ch)
+
+subprocess.run([
+    "ffmpeg", "-y", "-i", in_vid, "-c", "copy", "-map", "0",
+    "-f", "segment", "-segment_time", str(CHUNK_SEC), "-reset_timestamps", "1",
+    "split_work/chunk_%03d.mp4"
+], check=True)
+
+chunks = sorted([os.path.join("split_work", x) for x in os.listdir("split_work") if x.startswith("chunk_") and x.endswith(".mp4")])
+chunk_urls = []
+for idx, cp in enumerate(chunks):
+    url = upload_to_gofile(cp)
+    chunk_urls.append({{"index": idx, "url": url}})
+    print(f"[Splitter] Uploaded chunk {{idx+1}}/{{len(chunks)}} -> {{url}}", flush=True)
+
+requests.post(f"{{RELAY_URL}}/api/relay/parallel/{{PARENT_JOB_ID}}/chunks", json={{"chunks": chunk_urls}}, timeout=30)
+print("[Splitter] Done! Stopping Splitter VPS.", flush=True)
+'''
+
+
+def build_parallel_merger_script(parent_job_id, relay_url, part_urls):
+    """Script chạy trên VPS cuối: Tải các đoạn đã render từ Gofile, ghép bằng ffmpeg -c copy (không render lại), gửi về tool."""
+    return f'''import os, json, subprocess, requests
+RELAY_URL = {json.dumps(relay_url)}
+PARENT_JOB_ID = {json.dumps(parent_job_id)}
+PART_URLS = {json.dumps(part_urls)}
+
+os.makedirs("merge_work", exist_ok=True)
+concat_lines = []
+for idx, url in enumerate(PART_URLS):
+    out_p = f"merge_work/part_{{idx:03d}}.mp4"
+    with requests.get(url, stream=True, timeout=300) as r:
+        r.raise_for_status()
+        with open(out_p, "wb") as f:
+            for ch in r.iter_content(1024*1024):
+                if ch: f.write(ch)
+    concat_lines.append(f"file 'part_{{idx:03d}}.mp4'\\n")
+
+with open("merge_work/concat.txt", "w", encoding="utf-8") as f:
+    f.writelines(concat_lines)
+
+final_mp4 = "merge_work/output_final.mp4"
+subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "merge_work/concat.txt", "-c", "copy", final_mp4], check=True)
+with open(final_mp4, "rb") as f:
+    requests.post(f"{{RELAY_URL}}/api/relay/job/{{PARENT_JOB_ID}}/upload_result", files={{"file": ("output_vietsub.mp4", f, "video/mp4")}}, timeout=600)
+print("[Merger] Merged & uploaded final video! Stopping Merger VPS.", flush=True)
+'''
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/chunks", methods=["POST"])
+def api_parallel_receive_chunks(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    chunks = data.get("chunks") or []
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": request.host_url.rstrip("/")})
+        pj["chunks"] = chunks
+        pj["total"] = len(chunks)
+    relay_url = pj["relay_url"]
+    pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+    for idx, ch in enumerate(chunks):
+        sub_job_id = f"{parent_job_id}_part_{idx:03d}"
+        if pool:
+            acc = pool[idx % len(pool)]
+            try:
+                dispatch_github_vps_with_account(sub_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch part {idx}: {e}", flush=True)
+    return jsonify({"status": "ok", "dispatched": len(chunks)})
+
+
+@app.route("/api/relay/parallel/<parent_job_id>/part_done", methods=["POST"])
+def api_parallel_part_done(parent_job_id):
+    data = request.get_json(silent=True) or {}
+    idx = int(data.get("index", 0))
+    url = data.get("url", "")
+    ready_to_merge = False
+    part_urls = []
+    relay_url = request.host_url.rstrip("/")
+    with PARALLEL_JOBS_LOCK:
+        pj = PARALLEL_JOBS.setdefault(parent_job_id, {"chunks": [], "parts": {}, "relay_url": relay_url})
+        pj["parts"][idx] = url
+        total = pj.get("total", 0)
+        if total > 0 and len(pj["parts"]) >= total and not pj.get("merging"):
+            pj["merging"] = True
+            ready_to_merge = True
+            part_urls = [pj["parts"][i] for i in range(total)]
+            relay_url = pj.get("relay_url", relay_url)
+    if ready_to_merge:
+        merge_job_id = f"{parent_job_id}_merge"
+        pool = get_github_accounts_pool() if "get_github_accounts_pool" in globals() else []
+        if pool:
+            acc = pool[0]
+            try:
+                dispatch_github_vps_with_account(merge_job_id, acc["token"], acc["repo"], relay_url)
+            except Exception as e:
+                print(f"[Parallel] Lỗi dispatch merger: {e}", flush=True)
+    return jsonify({"status": "ok", "ready_to_merge": ready_to_merge}), video_title, duration
         except Exception as e_inv:
             print(f"[!] Invidious instance {inst} thất bại: {e_inv}", flush=True)
 
@@ -8690,9 +9455,10 @@ def audit_and_dedupe_subtitles_ai(segments, api_keys, preferred_model, target_la
                 f"Bối cảnh & Chủ đề video: {srt_theme_summary}\n"
                 f"Hãy kiểm tra danh sách phụ đề sau. Nếu câu nào:\n"
                 f"- CHƯA ĐƯỢC DỊCH / còn tiếng nước ngoài / dịch thiếu,\n"
-                f"- HOẶC dịch KHÔNG SÁT NGHĨA, lệch chủ đề video, hoặc không ăn nhập với câu trước/sau,\n"
+                f"- HOẶC dịch KHÔNG SÁT NGHĨA từng ngôn từ, lệch chủ đề video, hoặc không ăn nhập với câu trước/sau,\n"
+                f"- HOẶC còn để từ tiếng Anh/nước ngoài (tên món ăn, tên người, địa danh, thuật ngữ...) chưa Việt hóa khiến giọng đọc Piper TTS bị vấp,\n"
                 f"hãy liệt kê các ID đó (mỗi ID dạng [[ID_X]]).\n"
-                f"Nếu TẤT CẢ đều đã dịch chuẩn, sát nghĩa và đồng bộ mạch nội dung, chỉ trả lời duy nhất chữ: OK\n\n{lines}"
+                f"Nếu TẤT CẢ đều đã dịch chuẩn, sát nghĩa, Việt hóa mượt cho Piper đọc và đồng bộ mạch nội dung, chỉ trả lời duy nhất chữ: OK\n\n{lines}"
             )
             res_json, _, _ = call_gemini_single_batch(api_keys, b_idx, preferred_model, prompt)
             if res_json and "candidates" in res_json and res_json["candidates"]:
@@ -8738,7 +9504,8 @@ def audit_and_dedupe_subtitles_ai(segments, api_keys, preferred_model, target_la
 
             lines_in = "\n".join(block_lines)
             prompt = (
-                f"BẮT BUỘC DỊCH LẠI SANG [{target_lang_label}] thật sát nghĩa, tự nhiên và ĐỒNG BỘ với mạch câu trước/sau.\n"
+                f"BẮT BUỘC DỊCH LẠI SANG [{target_lang_label}] thật SÁT NGHĨA từng ngôn từ, tự nhiên và ĐỒNG BỘ với mạch câu trước/sau.\n"
+                f"QUY TẮC VIỆT HÓA CHO PIPER TTS: Nếu có tên món ăn, tên người, địa danh, thuật ngữ tiếng Anh/nước ngoài, hãy dịch nghĩa tiếng Việt hoặc phiên âm Việt hóa dễ đọc (VD: bít tết, pít-da, sô-cô-la, Giôn, Ma-ry...) để giọng đọc Piper đọc mượt, KHÔNG để nguyên chữ tiếng Anh khó đọc.\n"
                 f"Chủ đề & Thuật ngữ toàn video: {srt_theme_summary}\n"
                 f"Chỉ trả về đúng định dạng [[ID_X]] Bản dịch mới (không kèm phần ngoặc mạch trước/sau):\n{lines_in}"
             )
@@ -8893,11 +9660,12 @@ def do_translate_core(segments, api_keys=None, preferred_model="gemini-3.5-flash
             f"Định hướng ngữ cảnh: {locked_context}\n"
             f"{context_preview}"
             f"NGUYÊN TẮC BẮT BUỘC ĐỂ BẢN DỊCH CHUẨN XÁC 100%:\n"
-            f"1. ĐÚNG NGỮ CẢNH & TỰ NHIÊN: Bắt trọn cảm xúc, ngữ điệu, quan hệ nhân vật. TUYỆT ĐỐI KHÔNG dịch thô 'tôi/bạn' lặp đi lặp lại như Google Dịch.\n"
-            f"2. ĐẠI TỪ XƯNG HÔ LINH HOẠT: Sử dụng đại từ xưng hô tự nhiên trong giao tiếp đời thường của người Việt (anh/em, cậu/tớ, chú/cháu, ông/bà, bạn/mình, mày/tao) tùy thuộc ngữ cảnh thoại.\n"
-            f"3. THÀNH NGỮ & TỪ LÓNG: Dịch thoát ý, mượt mà, đúng chất ngôn ngữ đời thường/phim ảnh, không dịch word-by-word.\n"
-            f"4. ĐỘ DÀI PHÙ HỢP LỒNG TIẾNG: Câu văn cô đọng, vừa vặn nhịp thở để lồng tiếng AI (TTS) khớp thời gian hình ảnh.\n"
-            f"5. BẮT BUỘC giữ nguyên định dạng [[ID_X]] Bản dịch cho từng câu:\n{lines_input}"
+            f"1. SÁT NGHĨA TỪNG NGÔN TỪ & ĐÚNG NGỮ CẢNH: Dịch chính xác, trọn vẹn từng ý và sắc thái của câu gốc theo đúng bối cảnh video. Không bịa thêm ý, không lược bỏ chi tiết quan trọng, không dịch thô 'tôi/bạn' như Google Dịch.\n"
+            f"2. VIỆT HÓA CHO PIPER TTS: Tuyệt đối KHÔNG để sót từ tiếng Anh/tiếng nước ngoài (tên món ăn, tên người, địa danh, thuật ngữ...) ở dạng nguyên gốc khó đọc. Hãy dịch sang tiếng Việt thuần hoặc phiên âm Việt hóa (VD: bít tết, pít-da, bơ-gơ, Giôn, Ma-ry...) để giọng đọc Piper TTS đọc trôi chảy.\n"
+            f"3. ĐẠI TỪ XƯNG HÔ LINH HOẠT: Sử dụng đại từ xưng hô tự nhiên trong giao tiếp đời thường của người Việt (anh/em, cậu/tớ, chú/cháu, ông/bà, bạn/mình, mày/tao) tùy thuộc ngữ cảnh thoại.\n"
+            f"4. THÀNH NGỮ & TỪ LÓNG: Dịch thoát ý, mượt mà, đúng chất ngôn ngữ đời thường/phim ảnh nhưng vẫn bám sát nghĩa gốc.\n"
+            f"5. ĐỘ DÀI PHÙ HỢP LỒNG TIẾNG: Câu văn cô đọng, vừa vặn nhịp thở để lồng tiếng AI (TTS) khớp thời gian hình ảnh.\n"
+            f"6. BẮT BUỘC giữ nguyên định dạng [[ID_X]] Bản dịch cho từng câu:\n{lines_input}"
         )
         res_json, used_model, err = call_gemini_single_batch(api_keys, b_idx, preferred_model, prompt)
         return b_idx, res_json, b_items, err
