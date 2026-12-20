@@ -8608,6 +8608,173 @@ def api_validate_gemini_keys():
     valid_c = sum(1 for r in results if r["valid"])
     return jsonify({"results": results, "valid_count": valid_c})
 
+def _has_cjk_chars(text):
+    return bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", text or ""))
+
+
+def _parse_flagged_ids(raw_text):
+    if not raw_text:
+        return set()
+    up = raw_text.strip()
+    if up.upper() == "OK" or "NO_ERROR" in up.upper():
+        return set()
+    ids = set()
+    for m in re.findall(r"(?:ID_)?(\d+)", up):
+        try:
+            ids.add(int(m))
+        except Exception:
+            pass
+    return ids
+
+
+def audit_and_dedupe_subtitles_ai(segments, api_keys, preferred_model, target_lang, target_lang_label, google_lang_code, locked_context, progress_cb):
+    """
+    AI Kiểm duyệt & Soát lặp phụ đề sau dịch:
+    1. Kiểm duyệt dịch thuật: phát hiện câu chưa dịch / còn tiếng nước ngoài, bắt AI dịch lại theo vòng lặp đến khi sạch.
+    2. Soát sub trùng lặp: chia đoạn 2p30 (150s) — hoặc gộp nhanh 600 câu/lô nếu video > 10 phút — để AI xóa bớt câu lặp >= 2 lần, giữ lại 1 câu duy nhất.
+    """
+    if not segments or not api_keys:
+        return segments
+
+    seg_map = {s["id"]: s for s in segments}
+    total_dur = max((float(s.get("end", 0) or 0) for s in segments), default=0.0)
+    is_long_video = total_dur > 600.0
+    audit_batch_size = 600 if is_long_video else 80
+    max_rounds = 3
+
+    # --- GIAI ĐOẠN 1: KIỂM DUYỆT DỊCH THUẬT ---
+    for rnd in range(1, max_rounds + 1):
+        progress_cb(90, f"AI Kiểm Duyệt (Vòng {rnd}/{max_rounds}): Đang quét lỗi chưa dịch / sót tiếng nước ngoài...")
+        flagged_ids = set()
+
+        # Quét nhanh cục bộ các câu còn ký tự CJK hoặc rỗng
+        if target_lang not in ("zh", "ja", "ko"):
+            for s in segments:
+                tr = (s.get("trans") or "").strip()
+                if not tr or _has_cjk_chars(tr):
+                    flagged_ids.add(s["id"])
+
+        # Gửi các lô cho AI kiểm duyệt song song
+        batches = [segments[i:i + audit_batch_size] for i in range(0, len(segments), audit_batch_size)]
+
+        def _audit_batch(b_idx, batch):
+            lines = "\n".join([f"[[ID_{s['id']}]] Gốc: {s.get('text','')} | Dịch: {s.get('trans','')}" for s in batch])
+            prompt = (
+                f"Bạn là AI Kiểm Duyệt Phụ Đề chuyên nghiệp. Ngôn ngữ đích bắt buộc: [{target_lang_label}].\n"
+                f"Hãy kiểm tra danh sách phụ đề sau. Nếu câu nào CHƯA ĐƯỢC DỊCH, còn nguyên tiếng Trung/tiếng nước ngoài, "
+                f"hoặc dịch thiếu/rỗng, hãy liệt kê các ID đó (mỗi ID dạng [[ID_X]]).\n"
+                f"Nếu TẤT CẢ đều đã dịch chuẩn sang [{target_lang_label}], chỉ trả lời duy nhất chữ: OK\n\n{lines}"
+            )
+            res_json, _, _ = call_gemini_single_batch(api_keys, b_idx, preferred_model, prompt)
+            if res_json and "candidates" in res_json and res_json["candidates"]:
+                raw = res_json["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if raw.upper().strip() != "OK":
+                    batch_ids = {s["id"] for s in batch}
+                    return _parse_flagged_ids(raw) & batch_ids
+            return set()
+
+        workers = min(len(batches), max(2, len(api_keys) * 2))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for f in as_completed([ex.submit(_audit_batch, idx, b) for idx, b in enumerate(batches)]):
+                try:
+                    flagged_ids.update(f.result())
+                except Exception:
+                    pass
+
+        if not flagged_ids:
+            progress_cb(94, "AI Kiểm Duyệt: Không phát hiện câu chưa dịch! Chuyển sang soát trùng lặp...")
+            break
+
+        # Bắt AI dịch lại các câu bị gắn cờ
+        progress_cb(92, f"Phát hiện {len(flagged_ids)} câu chưa dịch/lỗi, đang bắt AI dịch lại (Vòng {rnd})...")
+        retrans_list = [seg_map[sid] for sid in sorted(flagged_ids) if sid in seg_map]
+        re_batches = [retrans_list[i:i + 15] for i in range(0, len(retrans_list), 15)]
+
+        def _retranslate_batch(b_idx, b_segs):
+            lines_in = "\n".join([f"[[ID_{s['id']}]] {s.get('text','')}" for s in b_segs])
+            prompt = (
+                f"BẮT BUỘC DỊCH LẠI SANG [{target_lang_label}] (Không được giữ nguyên tiếng gốc).\n"
+                f"Ngữ cảnh: {locked_context}\n"
+                f"Giữ đúng định dạng [[ID_X]] Bản dịch:\n{lines_in}"
+            )
+            res_json, _, _ = call_gemini_single_batch(api_keys, b_idx, preferred_model, prompt)
+            expected = {s["id"] for s in b_segs}
+            parsed = {}
+            if res_json and "candidates" in res_json and res_json["candidates"]:
+                raw = res_json["candidates"][0]["content"]["parts"][0]["text"].strip()
+                parsed = parse_llm_translation_response(raw, expected)
+            missing = [(s["id"], s.get("text", "")) for s in b_segs if s["id"] not in parsed or not parsed[s["id"]].strip()]
+            if missing:
+                parsed.update(translate_google_batch(missing, target_lang=google_lang_code))
+            return parsed
+
+        with ThreadPoolExecutor(max_workers=min(len(re_batches), max(2, len(api_keys) * 2))) as ex:
+            for f in as_completed([ex.submit(_retranslate_batch, idx, b) for idx, b in enumerate(re_batches)]):
+                try:
+                    for sid, val in f.result().items():
+                        if sid in seg_map and val and val.strip():
+                            seg_map[sid]["trans"] = val.strip()
+                except Exception:
+                    pass
+
+    # --- GIAI ĐOẠN 2: SOÁT SUB TRÙNG LẶP (2p30/đoạn hoặc 600 câu/lô nếu video > 10p) ---
+    progress_cb(96, "AI Kiểm Duyệt: Đang soát trùng lặp phụ đề (giữ lại 1 câu duy nhất nếu lặp >= 2 lần)...")
+    if is_long_video:
+        dedupe_chunks = [segments[i:i + 600] for i in range(0, len(segments), 600)]
+    else:
+        windows = {}
+        for s in segments:
+            w_idx = int(float(s.get("start", 0) or 0) // 150)
+            windows.setdefault(w_idx, []).append(s)
+        dedupe_chunks = [windows[k] for k in sorted(windows.keys())]
+
+    remove_ids = set()
+
+    def _dedupe_chunk(c_idx, chunk):
+        if len(chunk) < 2:
+            return set()
+        lines = "\n".join([f"[[ID_{s['id']}]] {s.get('trans','')}" for s in chunk])
+        prompt = (
+            f"Bạn là AI Soát Phụ Đề. Hãy đọc lượt các câu phụ đề đã dịch dưới đây.\n"
+            f"Nếu có câu nào bị LẶP LẠI >= 2 lần liên tiếp hoặc gần nhau (cùng ý/trùng quá nhiều từ), "
+            f"hãy liệt kê các ID CẦN XÓA BỚT để chỉ giữ lại 1 câu duy nhất (mỗi ID dạng [[ID_X]]).\n"
+            f"Nếu đoạn này KHÔNG có câu nào lặp lại, chỉ trả lời duy nhất chữ: OK\n\n{lines}"
+        )
+        res_json, _, _ = call_gemini_single_batch(api_keys, c_idx, preferred_model, prompt)
+        if res_json and "candidates" in res_json and res_json["candidates"]:
+            raw = res_json["candidates"][0]["content"]["parts"][0]["text"].strip()
+            if raw.upper().strip() != "OK":
+                chunk_ids = {s["id"] for s in chunk}
+                return _parse_flagged_ids(raw) & chunk_ids
+        return set()
+
+    if dedupe_chunks:
+        workers = min(len(dedupe_chunks), max(2, len(api_keys) * 2))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for f in as_completed([ex.submit(_dedupe_chunk, idx, ch) for idx, ch in enumerate(dedupe_chunks)]):
+                try:
+                    remove_ids.update(f.result())
+                except Exception:
+                    pass
+
+    # Bảo vệ thêm: xóa câu trùng hệt câu ngay trước đó
+    cleaned_segments = []
+    prev_norm = None
+    for s in segments:
+        if s["id"] in remove_ids:
+            continue
+        norm = re.sub(r"\s+", " ", (s.get("trans") or "").strip().lower())
+        if norm and norm == prev_norm:
+            continue
+        prev_norm = norm
+        cleaned_segments.append(s)
+
+    removed_count = len(segments) - len(cleaned_segments)
+    if removed_count > 0:
+        progress_cb(99, f"AI Kiểm Duyệt hoàn tất: Đã lọc bỏ {removed_count} câu lặp!")
+    return cleaned_segments
+
+
 def do_translate_core(segments, api_keys=None, preferred_model="gemini-3.5-flash", target_lang="vi", target_lang_label="Tiếng Việt", google_lang_code="vi", pronoun_rule="auto", context_glossary="", engine="hybrid", force_all=False, progress_cb=None):
     if progress_cb is None:
         progress_cb = update_progress
@@ -8734,7 +8901,13 @@ def do_translate_core(segments, api_keys=None, preferred_model="gemini-3.5-flash
     if not translated_any:
         raise RuntimeError("Không thể dịch phụ đề. Vui lòng kiểm tra lại kết nối mạng hoặc thử lại với Google Translate!")
 
-    progress_cb(100, f"Hoàn tất dịch toàn bộ phụ đề sang {target_lang_label}!")
+    # Chạy AI Kiểm Duyệt & Soát Lặp Phụ Đề
+    if api_keys:
+        segments = audit_and_dedupe_subtitles_ai(
+            segments, api_keys, preferred_model, target_lang, target_lang_label, google_lang_code, locked_context, progress_cb
+        )
+
+    progress_cb(100, f"Hoàn tất dịch & kiểm duyệt toàn bộ phụ đề sang {target_lang_label}!")
     return segments, locked_context, engine
 
 @app.route("/translate", methods=["POST"])
