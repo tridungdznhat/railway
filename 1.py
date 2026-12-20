@@ -8637,14 +8637,40 @@ def audit_and_dedupe_subtitles_ai(segments, api_keys, preferred_model, target_la
         return segments
 
     seg_map = {s["id"]: s for s in segments}
+    id_to_idx = {s["id"]: idx for idx, s in enumerate(segments)}
     total_dur = max((float(s.get("end", 0) or 0) for s in segments), default=0.0)
     is_long_video = total_dur > 600.0
     audit_batch_size = 600 if is_long_video else 80
     max_rounds = 3
 
-    # --- GIAI ĐOẠN 1: KIỂM DUYỆT DỊCH THUẬT ---
+    # --- BƯỚC 0: PHÂN TÍCH CHỦ ĐỀ & NỘI DUNG TỔNG THỂ CỦA SRT ---
+    srt_theme_summary = locked_context
+    try:
+        progress_cb(89, "AI Kiểm Duyệt: Đang phân tích chủ đề, mạch truyện & thuật ngữ toàn file SRT...")
+        n_seg = len(segments)
+        sample_indices = sorted(set(
+            list(range(0, min(15, n_seg))) +
+            list(range(max(0, n_seg // 2 - 7), min(n_seg, n_seg // 2 + 8))) +
+            list(range(max(0, n_seg - 10), n_seg))
+        ))
+        sample_srt = "\n".join([f"{segments[i].get('text', '')}" for i in sample_indices if segments[i].get("text")])
+        theme_prompt = (
+            f"Hãy đọc các trích đoạn phụ đề (đầu, giữa, cuối) của video sau và tóm tắt ngắn gọn (<80 từ):\n"
+            f"1. Chủ đề / nội dung chính của video.\n"
+            f"2. Thuật ngữ chuyên ngành / tên riêng / nhân vật cần giữ thống nhất.\n"
+            f"3. Cách xưng hô & văn phong phù hợp nhất bằng [{target_lang_label}].\n\n{sample_srt}"
+        )
+        t_res, _, _ = call_gemini_single_batch(api_keys, 0, preferred_model, theme_prompt)
+        if t_res and "candidates" in t_res and t_res["candidates"]:
+            theme_text = t_res["candidates"][0]["content"]["parts"][0]["text"].strip()
+            if theme_text:
+                srt_theme_summary = f"{locked_context}\nChủ đề & Mạch nội dung SRT: {theme_text}"
+    except Exception:
+        pass
+
+    # --- GIAI ĐOẠN 1: KIỂM DUYỆT DỊCH THUẬT & ĐỒNG BỘ NGỮ CẢNH ---
     for rnd in range(1, max_rounds + 1):
-        progress_cb(90, f"AI Kiểm Duyệt (Vòng {rnd}/{max_rounds}): Đang quét lỗi chưa dịch / sót tiếng nước ngoài...")
+        progress_cb(90, f"AI Kiểm Duyệt (Vòng {rnd}/{max_rounds}): Đang quét lỗi chưa dịch, sai nghĩa & lệch mạch...")
         flagged_ids = set()
 
         # Quét nhanh cục bộ các câu còn ký tự CJK hoặc rỗng
@@ -8661,9 +8687,12 @@ def audit_and_dedupe_subtitles_ai(segments, api_keys, preferred_model, target_la
             lines = "\n".join([f"[[ID_{s['id']}]] Gốc: {s.get('text','')} | Dịch: {s.get('trans','')}" for s in batch])
             prompt = (
                 f"Bạn là AI Kiểm Duyệt Phụ Đề chuyên nghiệp. Ngôn ngữ đích bắt buộc: [{target_lang_label}].\n"
-                f"Hãy kiểm tra danh sách phụ đề sau. Nếu câu nào CHƯA ĐƯỢC DỊCH, còn nguyên tiếng Trung/tiếng nước ngoài, "
-                f"hoặc dịch thiếu/rỗng, hãy liệt kê các ID đó (mỗi ID dạng [[ID_X]]).\n"
-                f"Nếu TẤT CẢ đều đã dịch chuẩn sang [{target_lang_label}], chỉ trả lời duy nhất chữ: OK\n\n{lines}"
+                f"Bối cảnh & Chủ đề video: {srt_theme_summary}\n"
+                f"Hãy kiểm tra danh sách phụ đề sau. Nếu câu nào:\n"
+                f"- CHƯA ĐƯỢC DỊCH / còn tiếng nước ngoài / dịch thiếu,\n"
+                f"- HOẶC dịch KHÔNG SÁT NGHĨA, lệch chủ đề video, hoặc không ăn nhập với câu trước/sau,\n"
+                f"hãy liệt kê các ID đó (mỗi ID dạng [[ID_X]]).\n"
+                f"Nếu TẤT CẢ đều đã dịch chuẩn, sát nghĩa và đồng bộ mạch nội dung, chỉ trả lời duy nhất chữ: OK\n\n{lines}"
             )
             res_json, _, _ = call_gemini_single_batch(api_keys, b_idx, preferred_model, prompt)
             if res_json and "candidates" in res_json and res_json["candidates"]:
@@ -8682,20 +8711,36 @@ def audit_and_dedupe_subtitles_ai(segments, api_keys, preferred_model, target_la
                     pass
 
         if not flagged_ids:
-            progress_cb(94, "AI Kiểm Duyệt: Không phát hiện câu chưa dịch! Chuyển sang soát trùng lặp...")
+            progress_cb(94, "AI Kiểm Duyệt: Bản dịch đã sát nghĩa & đồng bộ! Chuyển sang soát trùng lặp...")
             break
 
-        # Bắt AI dịch lại các câu bị gắn cờ
-        progress_cb(92, f"Phát hiện {len(flagged_ids)} câu chưa dịch/lỗi, đang bắt AI dịch lại (Vòng {rnd})...")
+        # Bắt AI dịch lại các câu bị gắn cờ kèm ngữ cảnh câu trước/sau & chủ đề SRT
+        progress_cb(92, f"Phát hiện {len(flagged_ids)} câu cần dịch lại cho sát nghĩa & khớp mạch (Vòng {rnd})...")
         retrans_list = [seg_map[sid] for sid in sorted(flagged_ids) if sid in seg_map]
         re_batches = [retrans_list[i:i + 15] for i in range(0, len(retrans_list), 15)]
 
         def _retranslate_batch(b_idx, b_segs):
-            lines_in = "\n".join([f"[[ID_{s['id']}]] {s.get('text','')}" for s in b_segs])
+            block_lines = []
+            for s in b_segs:
+                idx = id_to_idx.get(s["id"], -1)
+                prev_ctx = " / ".join([
+                    (segments[k].get("trans") or segments[k].get("text") or "").strip()
+                    for k in range(max(0, idx - 2), max(0, idx))
+                ]) if idx > 0 else ""
+                next_ctx = " / ".join([
+                    (segments[k].get("trans") or segments[k].get("text") or "").strip()
+                    for k in range(idx + 1, min(len(segments), idx + 2))
+                ]) if idx >= 0 and idx + 1 < len(segments) else ""
+                ctx_note = ""
+                if prev_ctx or next_ctx:
+                    ctx_note = f" (Mạch trước: [{prev_ctx}] | Mạch sau: [{next_ctx}])"
+                block_lines.append(f"[[ID_{s['id']}]] {s.get('text','')}{ctx_note}")
+
+            lines_in = "\n".join(block_lines)
             prompt = (
-                f"BẮT BUỘC DỊCH LẠI SANG [{target_lang_label}] (Không được giữ nguyên tiếng gốc).\n"
-                f"Ngữ cảnh: {locked_context}\n"
-                f"Giữ đúng định dạng [[ID_X]] Bản dịch:\n{lines_in}"
+                f"BẮT BUỘC DỊCH LẠI SANG [{target_lang_label}] thật sát nghĩa, tự nhiên và ĐỒNG BỘ với mạch câu trước/sau.\n"
+                f"Chủ đề & Thuật ngữ toàn video: {srt_theme_summary}\n"
+                f"Chỉ trả về đúng định dạng [[ID_X]] Bản dịch mới (không kèm phần ngoặc mạch trước/sau):\n{lines_in}"
             )
             res_json, _, _ = call_gemini_single_batch(api_keys, b_idx, preferred_model, prompt)
             expected = {s["id"] for s in b_segs}
